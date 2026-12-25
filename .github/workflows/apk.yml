@@ -1,0 +1,64 @@
+# Compila la APK privada de RelayVPN (v2.8.0, números fijos) y la sube como
+# artefacto firmado. Clona el repo PRIVADO relayvpn-apk con el PAT del
+# secret GH_PAT, corre las pruebas del núcleo Kotlin (protocolo v7 + crypto
+# + interoperabilidad de claves) y firma con el keystore del repo privado.
+
+name: apk
+
+on:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Clonar el código privado de la app (PAT en secrets)
+        env:
+          PAT: ${{ secrets.GH_PAT }}
+        run: |
+          if [ -z "$PAT" ]; then
+            echo "::error::falta el secret GH_PAT"
+            exit 1
+          fi
+          git clone --depth 1 "https://x-access-token:${PAT}@github.com/${GITHUB_REPOSITORY_OWNER}/relayvpn-apk.git" app
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.27.4'
+          channel: stable
+          cache: true
+
+      - name: Preparar el proyecto
+        run: |
+          cd app
+          echo "flutter.sdk=$FLUTTER_ROOT" > android/local.properties
+          flutter pub get
+
+      - name: Pruebas del núcleo Kotlin (protocolo v7, crypto, interop de claves)
+        run: |
+          cd app/android
+          chmod +x gradlew
+          ./gradlew test --no-daemon
+
+      - name: Compilar la APK firmada (universal)
+        run: |
+          cd app
+          flutter build apk --release
+
+      - name: Verificar la firma
+        run: |
+          cd app/build/app/outputs/flutter-apk
+          ls -la
+          "$ANDROID_HOME"/build-tools/*/apksigner verify --print-certs app-release.apk | head -6
+
+      - name: Subir la APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: relayvpn-apk-privada
+          path: app/build/app/outputs/flutter-apk/app-release.apk

@@ -1,0 +1,122 @@
+# Servidor RelayVPN v7.1 con rotación cada 5,5 horas.
+#
+# Cómo funciona:
+#   1. Clona el repo PRIVADO del código (relayvpn-servidor) usando el PAT
+#      guardado en el secret GH_PAT (nunca en el código).
+#   2. Compila y arranca el servidor con los números fijos del dueño.
+#   3. El job vive 5 h 28 min (límite de GitHub: 6 h por job) y al terminar
+#      SE LANZA A SÍ MISMO (workflow_dispatch) → ciclo de ~5,5 h.
+#   4. `concurrency` con cancel-in-progress garantiza UN solo servidor.
+#   5. Un cron cada 6 h es la red de seguridad si la cadena se rompe, y un
+#      commit vacío semanal evita que GitHub desactive los cron (60 días
+#      sin actividad).
+#
+# NOTA honesta: GitHub no da Actions para hosting perpetuo; el dueño del
+# repo conoce y acepta el riesgo de suspensión. Alternativa seria: VPS
+# (ver DESPLIEGUE.md del repo privado del servidor).
+
+name: servidor
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 */6 * * *"   # red de seguridad cada 6 h (evita la punta de la hora)
+    - cron: "23 3 * * 1"     # keepalive semanal
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  servidor:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '17 */6 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340            # 5 h 40 min < límite de 6 h por job
+    concurrency:
+      group: servidor-unico
+      cancel-in-progress: true
+    steps:
+      - name: Clonar el código privado (PAT en secrets)
+        env:
+          PAT: ${{ secrets.GH_PAT }}
+        run: |
+          if [ -z "$PAT" ]; then
+            echo "::error::falta el secret GH_PAT (token con permiso repo para clonar relayvpn-servidor)"
+            exit 1
+          fi
+          git clone --depth 1 "https://x-access-token:${PAT}@github.com/${GITHUB_REPOSITORY_OWNER}/relayvpn-servidor.git" servidor
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Compilar
+        id: compilar
+        run: cd servidor && go build -o ../rtcvpn-server ./cmd/rtcvpn-server
+
+      - name: ¿TURN configurado?
+        id: turn
+        env:
+          TURN_USER: ${{ secrets.RTCVPN_TURN_USER }}
+          TURN_PASS: ${{ secrets.RTCVPN_TURN_PASS }}
+          TURN_SECRET: ${{ secrets.RTCVPN_TURN_SECRET }}
+        run: |
+          if { [ -z "$TURN_USER" ] || [ -z "$TURN_PASS" ]; } && [ -z "$TURN_SECRET" ]; then
+            echo "configurado=false" >> "$GITHUB_OUTPUT"
+            echo "⚠️  TURN sin configurar: añade RTCVPN_TURN_USER + RTCVPN_TURN_PASS"
+            echo "    (o RTCVPN_TURN_SECRET) a los secrets de este repo."
+            echo "    Recomendado: Cloudflare Realtime TURN — ver README."
+          else
+            echo "configurado=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Arrancar el servidor (5 h 28 min)
+        if: steps.turn.outputs.configurado == 'true'
+        env:
+          RTCVPN_PHONES: "5355567134,5350155246"
+          RTCVPN_KEY: ${{ secrets.RTCVPN_KEY }}
+          RTCVPN_TURN_SERVERS: ${{ secrets.RTCVPN_TURN_SERVERS }}
+          RTCVPN_TURN_USER: ${{ secrets.RTCVPN_TURN_USER }}
+          RTCVPN_TURN_PASS: ${{ secrets.RTCVPN_TURN_PASS }}
+          RTCVPN_TURN_SECRET: ${{ secrets.RTCVPN_TURN_SECRET }}
+          RTCVPN_STATUS_PORT: "8080"
+        run: |
+          ( sleep 90 && curl -s --max-time 10 http://127.0.0.1:8080/status > /tmp/salud.json \
+              && echo "== estado del servidor a los 90 s ==" \
+              && python3 -m json.tool /tmp/salud.json | head -40 ) &
+          timeout --signal=SIGTERM --kill-after=30s 19680s ./rtcvpn-server 2>&1 | tee -a servidor.log || code=$?
+          echo "el servidor terminó (código ${code:-0}) — rotando"
+          echo "== últimas líneas del log =="
+          tail -20 servidor.log
+
+      - name: Rotar: lanzar el siguiente run
+        if: always() && steps.compilar.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run servidor.yml --repo "$GITHUB_REPOSITORY"
+          echo "siguiente run lanzado"
+
+      - name: Guardar el log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-servidor
+          path: servidor.log
+          if-no-files-found: ignore
+
+  keepalive:
+    # Commit vacío semanal: sin commits, GitHub desactiva los workflows
+    # programados a los 60 días de inactividad del repo.
+    if: github.event_name == 'schedule' && github.event.schedule == '23 3 * * 1'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Commit vacío
+        run: |
+          git config user.name "keepalive-bot"
+          git config user.email "actions@github.com"
+          git commit --allow-empty -m "keepalive: mantiene activos los cron"
+          git push
