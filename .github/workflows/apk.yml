@@ -46,6 +46,17 @@ jobs:
           chmod +x gradlew
           ./gradlew test --no-daemon
 
+      - name: Diagnóstico de pruebas fallidas
+        if: failure()
+        run: |
+          cd app
+          find build -path "*test-results*" -name "TEST-*.xml" -exec grep -l "<failure" {} \; | while read -r f; do
+            echo "===== $f ====="
+            grep -oE '<testcase name="[^"]*" classname="[^"]*"' "$f"
+            grep -oE '<failure message="[^"]{0,300}' "$f"
+            echo "----------------------------------------"
+          done
+
       - name: Compilar la APK firmada (universal)
         run: |
           cd app
