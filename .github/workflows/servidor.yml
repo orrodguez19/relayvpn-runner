@@ -89,7 +89,7 @@ jobs:
           echo "== últimas líneas del log =="
           tail -20 servidor.log
 
-      - name: Rotar: lanzar el siguiente run
+      - name: "Rotar: lanzar el siguiente run"
         if: always() && steps.compilar.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
