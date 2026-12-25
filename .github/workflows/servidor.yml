@@ -7,9 +7,12 @@
 #   3. El job vive 5 h 28 min (límite de GitHub: 6 h por job) y al terminar
 #      SE LANZA A SÍ MISMO (workflow_dispatch) → ciclo de ~5,5 h.
 #   4. `concurrency` con cancel-in-progress garantiza UN solo servidor.
-#   5. Un cron cada 6 h es la red de seguridad si la cadena se rompe, y un
-#      commit vacío semanal evita que GitHub desactive los cron (60 días
-#      sin actividad).
+#   5. Un cron cada 6 h es la red de seguridad si la cadena se rompe (y el
+#      único reintento mientras el TURN no esté configurado), y un commit
+#      vacío semanal evita que GitHub desactive los cron (60 días sin
+#      actividad).
+#   6. Anti-bucle: si el servidor muere antes de 10 min (config mal), la
+#      rotación espera 20 min; si el TURN no está configurado, no rota.
 #
 # NOTA honesta: GitHub no da Actions para hosting perpetuo; el dueño del
 # repo conoce y acepta el riesgo de suspensión. Alternativa seria: VPS
@@ -54,7 +57,7 @@ jobs:
         id: compilar
         run: cd servidor && go build -o ../rtcvpn-server ./cmd/rtcvpn-server
 
-      - name: ¿TURN configurado?
+      - name: "¿TURN configurado?"
         id: turn
         env:
           TURN_USER: ${{ secrets.RTCVPN_TURN_USER }}
@@ -63,14 +66,15 @@ jobs:
         run: |
           if { [ -z "$TURN_USER" ] || [ -z "$TURN_PASS" ]; } && [ -z "$TURN_SECRET" ]; then
             echo "configurado=false" >> "$GITHUB_OUTPUT"
-            echo "⚠️  TURN sin configurar: añade RTCVPN_TURN_USER + RTCVPN_TURN_PASS"
-            echo "    (o RTCVPN_TURN_SECRET) a los secrets de este repo."
-            echo "    Recomendado: Cloudflare Realtime TURN — ver README."
+            echo "TURN sin configurar: añade RTCVPN_TURN_USER + RTCVPN_TURN_PASS"
+            echo "(o RTCVPN_TURN_SECRET) a los secrets de este repo."
+            echo "Recomendado: Cloudflare Realtime TURN — ver README."
+            echo "Este run termina aquí; el cron de cada 6 h lo reintenta."
           else
             echo "configurado=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Arrancar el servidor (5 h 28 min)
+      - name: "Arrancar el servidor (5 h 28 min)"
         if: steps.turn.outputs.configurado == 'true'
         env:
           RTCVPN_PHONES: "5355567134,5350155246"
@@ -81,16 +85,24 @@ jobs:
           RTCVPN_TURN_SECRET: ${{ secrets.RTCVPN_TURN_SECRET }}
           RTCVPN_STATUS_PORT: "8080"
         run: |
+          START=$(date +%s)
           ( sleep 90 && curl -s --max-time 10 http://127.0.0.1:8080/status > /tmp/salud.json \
               && echo "== estado del servidor a los 90 s ==" \
               && python3 -m json.tool /tmp/salud.json | head -40 ) &
-          timeout --signal=SIGTERM --kill-after=30s 19680s ./rtcvpn-server 2>&1 | tee -a servidor.log || code=$?
-          echo "el servidor terminó (código ${code:-0}) — rotando"
+          set +e
+          timeout --signal=SIGTERM --kill-after=30s 19680s ./rtcvpn-server 2>&1 | tee -a servidor.log
+          set -e
+          ELAPSED=$(( $(date +%s) - START ))
+          echo "== el servidor vivió $((ELAPSED / 60)) min =="
           echo "== últimas líneas del log =="
           tail -20 servidor.log
+          if [ "$ELAPSED" -lt 600 ]; then
+            echo "murió pronto (¿config?): esperando 20 min antes de rotar para no hacer bucle"
+            sleep 1200
+          fi
 
       - name: "Rotar: lanzar el siguiente run"
-        if: always() && steps.compilar.outcome == 'success'
+        if: always() && steps.compilar.outcome == 'success' && steps.turn.outputs.configurado == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
